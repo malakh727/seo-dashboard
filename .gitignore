@@ -11,3 +11,8 @@ build/
 # Logs
 *.log
 npm-debug.log*
+
+# Cloudflare Wrangler local state (local D1 database, caches)
+.wrangler/
+.dev.vars*
+!.dev.vars.example
