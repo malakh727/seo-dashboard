@@ -1,4 +1,5 @@
 export const environment = {
   production: true,
-  apiUrl: 'http://localhost:3000', // Replace with your production backend URL
+  // Same origin: the Worker serves this app and the API under /api.
+  apiUrl: '',
 };
