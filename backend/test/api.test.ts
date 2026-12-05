@@ -17,16 +17,32 @@ const freshIp = () => `198.51.${Math.floor(++ipCounter / 250)}.${ipCounter % 250
 function setup(pages: Parameters<typeof fakeNetwork>[0]['pages'] = { 'https://example.com/': () => html(GOOD_PAGE) }) {
   const network = fakeNetwork({ dns: DNS, pages });
   const app = createApp({ fetch: network });
-  const call = (path: string, init: RequestInit = {}, bindings: object = env) =>
-    app.request(path, { ...init, headers: { 'cf-connecting-ip': freshIp(), ...init.headers } }, bindings);
-  const analyze = (body: unknown, headers: Record<string, string> = {}) =>
-    call('/api/seo/analyze', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...headers },
-      body: typeof body === 'string' ? body : JSON.stringify(body),
-    });
-  return { network, call, analyze };
+
+  /** One browser: it keeps the visitor cookie the API sets and sends it back. */
+  const browser = () => {
+    let cookie: string | undefined;
+    const call = async (path: string, init: RequestInit = {}, bindings: object = env) => {
+      const headers = new Headers(init.headers);
+      if (!headers.has('cf-connecting-ip')) headers.set('cf-connecting-ip', freshIp());
+      if (cookie && !headers.has('cookie')) headers.set('cookie', cookie);
+      const res = await app.request(path, { ...init, headers }, bindings);
+      const setCookie = res.headers.get('set-cookie');
+      if (setCookie) cookie = setCookie.split(';')[0];
+      return res;
+    };
+    const analyze = (body: unknown, headers: Record<string, string> = {}) =>
+      call('/api/seo/analyze', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      });
+    return { call, analyze, cookie: () => cookie };
+  };
+
+  return { network, browser, ...browser() };
 }
+
+const titles = async (res: Response) => (await res.json<Array<{ title: string }>>()).map((e) => e.title);
 
 describe('POST /api/seo/analyze — input validation', () => {
   it('returns 400 when url is missing', async () => {
@@ -212,6 +228,93 @@ describe('history endpoints', () => {
     const res = await setup().call('/api/nope');
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: 'Not found' });
+  });
+});
+
+describe('history is private to each browser', () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const twoSites = {
+    'https://example.com/': () => html('<title>alice</title>'),
+    'https://example.com/b': () => html('<title>bob</title>'),
+  };
+
+  it('gives a new browser an HttpOnly visitor cookie once', async () => {
+    const { call } = setup();
+    const first = await call('/api/seo/history');
+    const cookie = first.headers.get('set-cookie') ?? '';
+    expect(cookie).toMatch(/^seo_visitor=[0-9a-f-]{36}; /);
+    expect(UUID.test(cookie.slice('seo_visitor='.length, cookie.indexOf(';')))).toBe(true);
+    expect(cookie).toContain('HttpOnly');
+    expect(cookie).toContain('SameSite=Lax');
+    expect(cookie).toContain('Path=/api');
+    expect(cookie).toMatch(/Max-Age=\d+/);
+
+    const second = await call('/api/seo/history');
+    expect(second.headers.get('set-cookie')).toBeNull();
+  });
+
+  it('replaces a visitor cookie that is not a random id', async () => {
+    const res = await setup().call('/api/seo/history', { headers: { cookie: 'seo_visitor=alice' } });
+    expect(res.headers.get('set-cookie')).toMatch(/^seo_visitor=[0-9a-f-]{36}; /);
+  });
+
+  it('lists only the analyses made in this browser', async () => {
+    const { browser } = setup(twoSites);
+    const alice = browser();
+    const bob = browser();
+    await alice.analyze({ url: 'https://example.com/' });
+    await bob.analyze({ url: 'https://example.com/b' });
+
+    expect(await titles(await alice.call('/api/seo/history'))).toEqual(['alice']);
+    expect(await titles(await bob.call('/api/seo/history'))).toEqual(['bob']);
+    expect(await titles(await browser().call('/api/seo/history'))).toEqual([]);
+  });
+
+  it("does not report another browser's previous score", async () => {
+    const { browser } = setup(twoSites);
+    await browser().analyze({ url: 'https://example.com/' });
+    const res = await browser().analyze({ url: 'https://example.com/' });
+    expect((await res.json<{ previousScore: number | null }>()).previousScore).toBeNull();
+  });
+
+  it('opens a report from any browser with its link, so sharing works', async () => {
+    const { browser } = setup();
+    const report = await (await browser().analyze({ url: 'https://example.com/' })).json<{ _id: string }>();
+    const res = await browser().call(`/api/seo/history/${report._id}`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ _id: report._id, url: 'https://example.com/' });
+  });
+
+  it("cannot delete another browser's analysis", async () => {
+    const { browser } = setup();
+    const alice = browser();
+    const report = await (await alice.analyze({ url: 'https://example.com/' })).json<{ _id: string }>();
+
+    expect((await browser().call(`/api/seo/history/${report._id}`, { method: 'DELETE' })).status).toBe(404);
+    expect(await (await alice.call('/api/seo/history')).json()).toHaveLength(1);
+  });
+
+  it("clear all removes only this browser's history", async () => {
+    const { browser } = setup(twoSites);
+    const alice = browser();
+    const bob = browser();
+    await alice.analyze({ url: 'https://example.com/' });
+    await bob.analyze({ url: 'https://example.com/b' });
+
+    expect((await alice.call('/api/seo/history', { method: 'DELETE' })).status).toBe(200);
+    expect(await titles(await alice.call('/api/seo/history'))).toEqual([]);
+    expect(await titles(await bob.call('/api/seo/history'))).toEqual(['bob']);
+  });
+
+  it('stores a hash of the cookie, never the cookie itself', async () => {
+    const alice = setup().browser();
+    await alice.analyze({ url: 'https://example.com/' });
+    const token = alice.cookie()!.split('=')[1];
+
+    const { results } = await env.DB.prepare('SELECT visitor_hash FROM analyses').all<{ visitor_hash: string }>();
+    expect(results).toHaveLength(1);
+    expect(results[0].visitor_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(results[0].visitor_hash).not.toContain(token);
   });
 });
 

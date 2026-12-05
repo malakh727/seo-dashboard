@@ -7,6 +7,7 @@ import type { FetchFn } from './security/dns';
 import { fetchHtmlSafely } from './security/safe-fetch';
 import { parseSeo } from './seo/parse';
 import { calculateScore } from './seo/score';
+import { visitor, type VisitorVariables } from './visitor';
 
 export interface AppOptions {
   /** Outbound fetch used for DNS-over-HTTPS and page requests. Injected in tests. */
@@ -16,7 +17,10 @@ export interface AppOptions {
 const MAX_URL_LENGTH = 2048;
 
 export function createApp(options: AppOptions = {}) {
-  const app = new Hono<{ Bindings: Env }>();
+  const app = new Hono<{ Bindings: Env; Variables: VisitorVariables }>();
+
+  // Sets c.var.visitor: history is per browser (see ./visitor.ts).
+  app.use('/api/seo/*', visitor);
 
   app.post('/api/seo/analyze', rateLimit, async (c) => {
     const body = await c.req.json<{ url?: unknown }>().catch(() => null);
@@ -28,25 +32,26 @@ export function createApp(options: AppOptions = {}) {
     const data = parseSeo(page.html);
     const { score, scoreBreakdown } = calculateScore(data);
 
-    const previousScore = await latestScoreFor(c.env.DB, url);
-    const analysis = await insertAnalysis(c.env.DB, { url, ...data, score, scoreBreakdown });
+    const previousScore = await latestScoreFor(c.env.DB, c.var.visitor, url);
+    const analysis = await insertAnalysis(c.env.DB, c.var.visitor, { url, ...data, score, scoreBreakdown });
     return c.json({ ...analysis, previousScore });
   });
 
-  app.get('/api/seo/history', async (c) => c.json(await listAnalyses(c.env.DB)));
+  app.get('/api/seo/history', async (c) => c.json(await listAnalyses(c.env.DB, c.var.visitor)));
 
+  // Any browser may open one analysis by id: that is how shared report links work.
   app.get('/api/seo/history/:id', async (c) => {
     const analysis = await getAnalysis(c.env.DB, c.req.param('id'));
     return analysis ? c.json(analysis) : c.json({ error: 'Analysis not found' }, 404);
   });
 
   app.delete('/api/seo/history/:id', rateLimit, async (c) => {
-    const deleted = await deleteAnalysis(c.env.DB, c.req.param('id'));
+    const deleted = await deleteAnalysis(c.env.DB, c.var.visitor, c.req.param('id'));
     return deleted ? c.json({ message: 'Deleted' }) : c.json({ error: 'Analysis not found' }, 404);
   });
 
   app.delete('/api/seo/history', rateLimit, async (c) => {
-    await deleteAllAnalyses(c.env.DB);
+    await deleteAllAnalyses(c.env.DB, c.var.visitor);
     return c.json({ message: 'All analyses deleted' });
   });
 

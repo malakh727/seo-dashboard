@@ -25,7 +25,13 @@ describe('Worker entry (default export)', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ title: 'Example Domain', score: 40, previousScore: null });
 
-    const history = await exports.default.fetch('https://seo.example/api/seo/history');
+    // Over HTTPS the visitor cookie is also Secure. The same browser sees its analysis.
+    const setCookie = res.headers.get('set-cookie') ?? '';
+    expect(setCookie).toMatch(/^seo_visitor=[0-9a-f-]{36}; /);
+    expect(setCookie).toContain('Secure');
+
+    const cookie = setCookie.split(';')[0];
+    const history = await exports.default.fetch('https://seo.example/api/seo/history', { headers: { cookie } });
     expect(await history.json()).toHaveLength(1);
   });
 

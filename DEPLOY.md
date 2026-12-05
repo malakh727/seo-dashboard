@@ -6,6 +6,7 @@
 - The Worker serves the Angular build (`frontend/dist/frontend/browser`) as static assets. Unknown paths such as `/report` and `/history` get `index.html`, so client-side routing works.
 - Requests to `/api/*` run the Worker first. The API is a Hono app in `backend/src`.
 - Data lives in Cloudflare D1 (SQLite): one `analyses` table, created by `backend/migrations`.
+- History is per browser: the API gives each browser an anonymous `HttpOnly` cookie and stores only its SHA-256 hash with each analysis (`backend/src/visitor.ts`, migration `0002`).
 - The API fetches the target pages through `backend/src/security/` (SSRF checks, DNS-over-HTTPS, redirect checks, 10 s timeout, 2 MB cap). A Workers Rate Limiting binding limits the analyze and delete routes.
 
 ## 2. One-time setup
@@ -37,7 +38,7 @@ npm run db:migrate:remote
 You must do this before the first deploy, and again each time you add a file to `backend/migrations/`.
 Workers Builds does not run migrations for you.
 
-You can also do this in the dashboard instead of the CLI. Go to **Storage & Databases > D1 > Create**, name the database `seo-dashboard`, and copy its id into `wrangler.jsonc`. Then paste the contents of `backend/migrations/0001_create_analyses.sql` into the database's **Console** and run it. If you do it this way, `wrangler d1 migrations list --remote` will later show the migration as not applied, so use the CLI if you plan to add migrations.
+You can also do this in the dashboard instead of the CLI. Go to **Storage & Databases > D1 > Create**, name the database `seo-dashboard`, and copy its id into `wrangler.jsonc`. Then paste the contents of each file in `backend/migrations/` into the database's **Console**, in order (`0001`, then `0002`), and run them. If you do it this way, `wrangler d1 migrations list --remote` will later show the migrations as not applied, so use the CLI if you plan to add migrations.
 
 Why we do not use automatic provisioning: current Wrangler can create a D1 database at deploy time when `database_id` is left out. But the API token that Workers Builds creates for you has no D1 permissions, according to the Workers Builds docs. Also, the new database would still be empty until you apply the migration. Creating the database once by hand is the reliable path.
 
@@ -77,14 +78,15 @@ Replace `BASE` with your URL, for example `https://seo-dashboard.<your-subdomain
 ```bash
 BASE=https://seo-dashboard.<your-subdomain>.workers.dev
 
-# 200 with a score and previousScore
-curl -s -X POST $BASE/api/seo/analyze -H 'content-type: application/json' -d '{"url":"https://example.com"}'
+# 200 with a score and previousScore. -c/-b keep the visitor cookie, like a browser.
+curl -s -c jar.txt -b jar.txt -X POST $BASE/api/seo/analyze -H 'content-type: application/json' -d '{"url":"https://example.com"}'
 
 # 403: blocked by the SSRF guard
 curl -s -X POST $BASE/api/seo/analyze -H 'content-type: application/json' -d '{"url":"http://169.254.169.254/"}'
 curl -s -X POST $BASE/api/seo/analyze -H 'content-type: application/json' -d '{"url":"http://[::1]/"}'
 
-# The history list contains the analysis
+# This browser's history contains the analysis; a new browser (no cookie) gets []
+curl -s -b jar.txt $BASE/api/seo/history
 curl -s $BASE/api/seo/history
 ```
 
@@ -94,6 +96,7 @@ Then check these in a browser:
 - Analyze the same URL again. The score card shows the change from the previous run.
 - `/history` lists the runs and shows a trend chart once a domain has two or more runs.
 - **Share report** copies a `/report?id=…` link, and the link opens the saved report.
+- Open `/history` in a private window. It is empty, and the share link still opens there.
 - Send more than 10 analyses within a minute. The UI shows "Too many requests" (HTTP 429).
 - In the dashboard, open the Worker's **Observability** (logs) tab and confirm there are no errors. Observability is enabled in `wrangler.jsonc`.
 
@@ -124,8 +127,9 @@ Local dev uses the placeholder D1 id. That works because local D1 data is stored
 
 ## 6. Status / needs more work
 
-- **History is global.** Every visitor sees and shares the same history, and anyone can delete one entry or clear all of them. The delete routes are only rate-limited. Before you share the link widely, remove "clear all", or add ownership (for example, an anonymous visitor id stored in a cookie and a column in `analyses`) or authentication.
-- **History list is capped** at the newest 200 analyses. Older rows stay in D1 and are still reachable through `/report?id=`.
+- **History is per browser, not per person.** Clearing cookies, a private window or another device starts an empty history. The old rows stay in D1 and their share links still open, but no one sees them in a list. Rows from before migration `0002` have no owner and are hidden the same way.
+- **Nothing deletes old rows.** Every new browser adds rows that nobody else sees. If storage grows, add a scheduled cleanup (a Cron Trigger that deletes rows older than, say, 90 days).
+- **History list is capped** at each browser's newest 200 analyses. Older rows stay in D1 and are still reachable through `/report?id=`.
 - **CPU limit.** The Workers Free plan allows 10 ms of CPU time per request. Parsing large pages can go over that. Rough Node.js timings with `cheerio/slim`: about 7 ms for a 180 KB page and 26 ms for a 780 KB page. Very large pages may fail with error 1102. If this happens often, parse less of the page, switch the parser to the built-in `HTMLRewriter`, or move to Workers Paid.
 - **DNS rebinding.** The DoH check and the real `fetch` resolve the name separately, so a hostile DNS server could answer differently the second time. Workers have no route into a private network, which limits the impact. The guard cannot pin the checked IP for the fetch.
 - **Rate limits are approximate.** They are counted per Cloudflare location and are eventually consistent. They are keyed by client IP, so users behind a shared IP share one limit.
