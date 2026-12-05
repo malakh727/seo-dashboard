@@ -18,7 +18,7 @@ A web application that analyzes SEO elements of any given URL and presents the r
 - Word count analysis
 - SEO scoring system (0–100) with per-criterion breakdown, calculated server-side
 - Score delta tracking vs. previous analysis of the same URL (returned by the API as `previousScore`)
-- Persistent analysis history stored in Cloudflare D1 (the history list shows the newest 200)
+- Persistent analysis history stored in Cloudflare D1, private to each browser without an account (the list shows the newest 200)
 - Score trend charts per domain
 - Side-by-side URL comparison
 - Shareable report links (`/report?id=<id>`)
@@ -59,7 +59,7 @@ A web application that analyzes SEO elements of any given URL and presents the r
 3. The Worker validates the URL, checks its DNS answers, and fetches the page HTML (re-checking every redirect)
 4. HTML is parsed with Cheerio to extract SEO-related data
 5. The Worker calculates the SEO score (0–100) and saves the full analysis to D1
-6. Frontend displays the result and updates the history from the database
+6. Frontend displays the result and updates this browser's history from the database
 
 ---
 
@@ -164,19 +164,21 @@ Errors return `{ "error": "<message>" }` with these status codes:
 
 ### History
 
+History belongs to the browser that made it. On the first API request the Worker sets an anonymous `seo_visitor` cookie (a random id; `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS). Each analysis stores only the SHA-256 hash of that id. The history list, `previousScore` and both delete routes only see the current browser's analyses. One analysis can be opened by anyone who has its id, which is how share links work.
+
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/seo/history` | Get the newest 200 analyses (sorted by date desc) |
-| `GET` | `/api/seo/history/:id` | Get a single analysis by ID |
-| `DELETE` | `/api/seo/history/:id` | Delete a single analysis |
-| `DELETE` | `/api/seo/history` | Delete all analyses |
+| `GET` | `/api/seo/history` | This browser's newest 200 analyses (sorted by date desc) |
+| `GET` | `/api/seo/history/:id` | One analysis by ID, from any browser (used by share links) |
+| `DELETE` | `/api/seo/history/:id` | Delete one of this browser's analyses (404 for anyone else's) |
+| `DELETE` | `/api/seo/history` | Delete all of this browser's analyses |
 
 ---
 
 ## Future Improvements
 
 - Performance metrics integration (Core Web Vitals)
-- Authentication and user accounts (history is currently shared by all visitors)
+- Authentication and user accounts (history is tied to a browser cookie, so it does not follow you to another device)
 - Competitor comparison mode (in progress)
 
 ---

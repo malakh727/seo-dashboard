@@ -56,17 +56,27 @@ const fromRow = (r: AnalysisRow): Analysis => ({
 // rowid breaks ties between rows written in the same millisecond.
 const NEWEST_FIRST = 'ORDER BY analyzed_at DESC, rowid DESC';
 
-export async function insertAnalysis(db: D1Database, input: NewAnalysis, now = new Date()): Promise<Analysis> {
+// `visitor` below is the hashed visitor id from ./visitor.ts. History, previous
+// scores and deletes only ever touch that visitor's rows. Reading one analysis
+// by id does not check it: the random id in a report link is what grants access.
+
+export async function insertAnalysis(
+  db: D1Database,
+  visitor: string,
+  input: NewAnalysis,
+  now = new Date(),
+): Promise<Analysis> {
   const { url, ...fields } = input;
   const analysis: Analysis = { _id: crypto.randomUUID(), url, analyzedAt: now.toISOString(), ...fields };
   await db
     .prepare(
-      `INSERT INTO analyses (id, url, analyzed_at, title, meta_description, h1, h2, og_title, og_description,
-         og_image, canonical_url, image_count, images_without_alt, word_count, score, score_breakdown)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO analyses (id, visitor_hash, url, analyzed_at, title, meta_description, h1, h2, og_title,
+         og_description, og_image, canonical_url, image_count, images_without_alt, word_count, score, score_breakdown)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       analysis._id,
+      visitor,
       analysis.url,
       analysis.analyzedAt,
       analysis.title,
@@ -87,8 +97,11 @@ export async function insertAnalysis(db: D1Database, input: NewAnalysis, now = n
   return analysis;
 }
 
-export async function listAnalyses(db: D1Database, limit = HISTORY_LIMIT): Promise<Analysis[]> {
-  const { results } = await db.prepare(`SELECT * FROM analyses ${NEWEST_FIRST} LIMIT ?`).bind(limit).all<AnalysisRow>();
+export async function listAnalyses(db: D1Database, visitor: string, limit = HISTORY_LIMIT): Promise<Analysis[]> {
+  const { results } = await db
+    .prepare(`SELECT * FROM analyses WHERE visitor_hash = ? ${NEWEST_FIRST} LIMIT ?`)
+    .bind(visitor, limit)
+    .all<AnalysisRow>();
   return results.map(fromRow);
 }
 
@@ -97,16 +110,19 @@ export async function getAnalysis(db: D1Database, id: string): Promise<Analysis 
   return row ? fromRow(row) : null;
 }
 
-/** Score of the most recent analysis of exactly this URL, or null. */
-export async function latestScoreFor(db: D1Database, url: string): Promise<number | null> {
-  return db.prepare(`SELECT score FROM analyses WHERE url = ? ${NEWEST_FIRST} LIMIT 1`).bind(url).first<number>('score');
+/** Score of this visitor's most recent analysis of exactly this URL, or null. */
+export async function latestScoreFor(db: D1Database, visitor: string, url: string): Promise<number | null> {
+  return db
+    .prepare(`SELECT score FROM analyses WHERE visitor_hash = ? AND url = ? ${NEWEST_FIRST} LIMIT 1`)
+    .bind(visitor, url)
+    .first<number>('score');
 }
 
-export async function deleteAnalysis(db: D1Database, id: string): Promise<boolean> {
-  const { meta } = await db.prepare('DELETE FROM analyses WHERE id = ?').bind(id).run();
+export async function deleteAnalysis(db: D1Database, visitor: string, id: string): Promise<boolean> {
+  const { meta } = await db.prepare('DELETE FROM analyses WHERE id = ? AND visitor_hash = ?').bind(id, visitor).run();
   return meta.changes > 0;
 }
 
-export async function deleteAllAnalyses(db: D1Database): Promise<void> {
-  await db.prepare('DELETE FROM analyses').run();
+export async function deleteAllAnalyses(db: D1Database, visitor: string): Promise<void> {
+  await db.prepare('DELETE FROM analyses WHERE visitor_hash = ?').bind(visitor).run();
 }
