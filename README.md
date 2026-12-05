@@ -1,6 +1,9 @@
 # SEO Analytics Dashboard
 
 A web application that analyzes SEO elements of any given URL and presents the results in a clean, interactive dashboard.
+
+**Live demo:** coming soon — see [DEPLOY.md](DEPLOY.md)
+
 <img width="1833" height="892" alt="image" src="https://github.com/user-attachments/assets/4a7c3bee-a92a-4ce0-8ca9-acd515b6b5e7" />
 
 ---
@@ -14,15 +17,21 @@ A web application that analyzes SEO elements of any given URL and presents the r
 - Image count and missing alt-text reporting
 - Word count analysis
 - SEO scoring system (0–100) with per-criterion breakdown, calculated server-side
-- Score delta tracking vs. previous analysis of the same URL
-- Persistent analysis history stored in MongoDB (unlimited entries)
+- Score delta tracking vs. previous analysis of the same URL (returned by the API as `previousScore`)
+- Persistent analysis history stored in Cloudflare D1 (the history list shows the newest 200)
 - Score trend charts per domain
 - Side-by-side URL comparison
 - Shareable report links (`/report?id=<id>`)
 - Copy results to clipboard
 - Export results as JSON
 - Clean, responsive UI with loading skeletons
-- Rate limiting and private IP blocking on the backend
+- SSRF protection when fetching pages:
+  - only `http`/`https`, no credentials in the URL
+  - blocks `localhost`, `*.localhost`, `*.local`, `*.internal` and private/reserved IPv4 and IPv6 addresses (including `169.254.169.254`, `[::1]`, IPv4-mapped IPv6 and decimal/hex IPv4 forms)
+  - resolves the hostname over DNS-over-HTTPS and rejects it if any A/AAAA answer is private
+  - follows at most 5 redirects and re-checks every hop
+  - 10 s timeout, parses only `text/html` / `application/xhtml+xml`, reads at most 2 MB
+- Rate limiting (10 analyses or deletes per minute per client IP) with the Workers Rate Limiting binding
 
 ---
 
@@ -35,88 +44,71 @@ A web application that analyzes SEO elements of any given URL and presents the r
 
 ### Backend
 
-- Node.js
-- Express.js
-- Axios
-- Cheerio
-- MongoDB + Mongoose
+- Cloudflare Workers (one Worker serves the frontend and the API)
+- Hono
+- Cheerio (`cheerio/slim`, htmlparser2)
+- Cloudflare D1 (SQLite)
+- Vitest with `@cloudflare/vitest-plugin` (tests run in the Workers runtime)
 
 ---
 
 ## How It Works
 
 1. User enters a URL in the frontend
-2. Request is sent to the backend API
-3. Backend validates the URL and fetches the page HTML
+2. Request is sent to the API on the same origin (`/api/seo/analyze`)
+3. The Worker validates the URL, checks its DNS answers, and fetches the page HTML (re-checking every redirect)
 4. HTML is parsed with Cheerio to extract SEO-related data
-5. Backend calculates the SEO score (0–100) and saves the full analysis to MongoDB
+5. The Worker calculates the SEO score (0–100) and saves the full analysis to D1
 6. Frontend displays the result and updates the history from the database
 
 ---
 
-## Installation & Setup
+## Local Development
 
-### 1. Clone the repository
+Requirements: Node.js 24. You do not need a Cloudflare account to run the app locally.
 
 ```bash
 git clone https://github.com/malakh727/seo-dashboard.git
 cd seo-dashboard
+
+npm install                 # Worker toolchain: wrangler, vitest, hono, cheerio
+npm run build               # installs frontend deps and builds Angular
+npm run db:migrate:local    # creates the table in a local D1 database (.wrangler/state)
+npm run dev                 # wrangler dev: UI + API on http://localhost:8787
 ```
 
----
-
-### 2. Start MongoDB
-
-Using Docker (recommended):
+For live reload while you work on the UI, keep `npm run dev` running and start the Angular dev server in a second terminal:
 
 ```bash
-docker run -d --name mongodb -p 27017:27017 mongo:8
+npm run dev:frontend        # http://localhost:4200, proxies /api to http://localhost:8787
 ```
 
-Or use [MongoDB Atlas](https://cloud.mongodb.com) (free tier) and set the connection string in `backend/.env`.
-
----
-
-### 3. Configure the backend environment
-
-Create `backend/.env`:
-
-```
-MONGO_URI=mongodb://localhost:27017/seo-dashboard
-PORT=3000
-```
-
----
-
-### 4. Setup Backend
+Tests:
 
 ```bash
-cd backend
-npm install
-node src/app.js
+npm test                    # backend tests (run inside workerd)
+npm run typecheck
 ```
 
-Backend will run on:
+### Project layout
 
 ```
-http://localhost:3000
+wrangler.jsonc            Worker config: assets, D1, rate limiter
+backend/src/              Hono API (Worker entry: index.ts)
+backend/src/security/     URL guard, IP ranges, DNS-over-HTTPS, safe fetch
+backend/migrations/       D1 schema
+backend/test/             Vitest tests
+frontend/                 Angular app (built to frontend/dist/frontend/browser)
 ```
 
 ---
 
-### 5. Setup Frontend
+## Deployment
 
-```bash
-cd frontend
-npm install
-ng serve
-```
-
-Frontend will run on:
-
-```
-http://localhost:4200
-```
+The app runs as one Cloudflare Worker on the Free plan. The Worker serves the Angular build as static assets and handles `/api/*`, and it stores data in D1.
+Deploys use the Cloudflare dashboard's Git integration (Workers Builds): build command `npm run build`, deploy command `npx wrangler deploy`.
+Before the first deploy, create the D1 database and apply the migration.
+See [DEPLOY.md](DEPLOY.md) for the step-by-step setup, the post-deploy checks, and known limitations.
 
 ---
 
@@ -134,7 +126,7 @@ Request body:
 Response:
 ```json
 {
-  "_id": "64f1a2b3c4d5e6f7a8b9c0d1",
+  "_id": "7f9b60df-d0f3-49b8-a2e4-3cc490a5903f",
   "url": "https://example.com",
   "analyzedAt": "2026-04-04T17:23:51.102Z",
   "title": "Example Domain",
@@ -152,15 +144,29 @@ Response:
   "scoreBreakdown": [
     { "label": "Page title present", "points": 10, "maxPoints": 10, "passed": true },
     { "label": "Title length (30–60 chars)", "points": 15, "maxPoints": 15, "passed": true }
-  ]
+  ],
+  "previousScore": 70
 }
 ```
+
+`previousScore` is the score of the previous analysis of the same URL, or `null` on the first run.
+
+Errors return `{ "error": "<message>" }` with these status codes:
+
+| Status | Meaning |
+|---|---|
+| `400` | Missing or invalid URL, credentials in the URL, hostname does not resolve, site unreachable |
+| `403` | Private, internal or reserved address (directly, through DNS, or through a redirect) |
+| `408` | The page did not respond within 10 seconds |
+| `415` | The response is not HTML |
+| `429` | Rate limit reached |
+| `502` | The site returned an error status, or sent too many or broken redirects |
 
 ### History
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/seo/history` | Get all analyses (sorted by date desc) |
+| `GET` | `/api/seo/history` | Get the newest 200 analyses (sorted by date desc) |
 | `GET` | `/api/seo/history/:id` | Get a single analysis by ID |
 | `DELETE` | `/api/seo/history/:id` | Delete a single analysis |
 | `DELETE` | `/api/seo/history` | Delete all analyses |
@@ -170,7 +176,7 @@ Response:
 ## Future Improvements
 
 - Performance metrics integration (Core Web Vitals)
-- Authentication and user accounts
+- Authentication and user accounts (history is currently shared by all visitors)
 - Competitor comparison mode (in progress)
 
 ---
