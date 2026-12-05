@@ -9,6 +9,8 @@ export interface SeoResult {
   _id?: string;
   url?: string;
   analyzedAt?: string;
+  /** Score of the previous analysis of the same URL (analyze response only). */
+  previousScore?: number | null;
   title: string;
   metaDescription: string;
   h1: string[];

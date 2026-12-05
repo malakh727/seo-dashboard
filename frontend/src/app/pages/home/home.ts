@@ -109,6 +109,8 @@ export class HomePage {
 
     this.seoService.analyze(url).subscribe({
       next: (data: any) => {
+        // The API returns the score of the previous run of this URL (null on the first run).
+        if (data.previousScore !== undefined) this.previousScore.set(data.previousScore);
         this.result.set(data);
         this.historyService.loadAll();
         this.loading.set(false);
