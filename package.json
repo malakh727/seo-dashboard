@@ -1,8 +1,15 @@
 {
   "name": "seo-dashboard",
   "private": true,
+  "description": "SEO analyzer: Angular frontend + Hono API on one Cloudflare Worker with D1",
   "type": "module",
   "scripts": {
+    "build": "npm ci --prefix frontend && npm run build --prefix frontend",
+    "dev": "wrangler dev",
+    "dev:frontend": "npm start --prefix frontend",
+    "db:migrate:local": "wrangler d1 migrations apply seo-dashboard --local",
+    "db:migrate:remote": "wrangler d1 migrations apply seo-dashboard --remote",
+    "deploy": "npm run build && wrangler deploy",
     "test": "vitest run",
     "typecheck": "tsc -p backend"
   },
