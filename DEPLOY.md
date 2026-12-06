@@ -122,7 +122,7 @@ npm test                    # backend tests, run inside workerd via @cloudflare/
 npm run typecheck           # tsc for backend/
 ```
 
-Local dev uses the placeholder D1 id. That works because local D1 data is stored in `.wrangler/state` (git-ignored).
+`wrangler dev` and `npm run db:migrate:local` use a local copy of the database in `.wrangler/state` (git-ignored), never the real one.
 `wrangler dev` makes real outbound requests (DoH and the target pages), so you need internet access.
 
 ## 6. Status / needs more work

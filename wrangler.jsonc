@@ -19,9 +19,8 @@
     {
       "binding": "DB",
       "database_name": "seo-dashboard",
-      // Replace with the id printed by `npx wrangler d1 create seo-dashboard` (see DEPLOY.md).
-      // Local dev (`wrangler dev`, `--local` migrations) works with the placeholder.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      // Printed by `npx wrangler d1 create seo-dashboard` (see DEPLOY.md). Not a secret.
+      "database_id": "2ce32371-a615-4b0b-aae4-d4f73a389fcb",
       "migrations_dir": "backend/migrations"
     }
   ],
